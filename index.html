@@ -232,6 +232,14 @@ details.more .in{padding-top:10px}
 .est{margin:10px 0;text-align:center;background:rgba(59,130,255,.18);border:1.5px solid rgba(75,140,255,.7);border-radius:12px;padding:9px}
 .est .n{font:800 36px/0.95 'Barlow Condensed',sans-serif}
 .est small{display:block;color:#bcd0f7;font-size:12px}
+.bk{margin:-2px 0 10px;border:1.5px solid rgba(38,224,127,.45);background:rgba(38,224,127,.08);border-radius:12px;padding:9px 11px;font-size:13px}
+.bk-h{font-weight:800;font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;color:#7ff0b3;margin-bottom:4px}
+.bk-r{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;color:var(--mut);padding:2px 0}
+.bk-r b{color:var(--txt)}
+.bk-r small{color:var(--mut)}
+.bk-v{margin-top:5px;color:var(--mut);font-size:12.5px}
+.bk-v.ok{color:#9af3c0}
+.bk-v b{color:var(--ok)}
 .tl{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .tl .x{font-size:13px;color:var(--mut);flex:1;min-width:140px}
 .tl .x b{color:var(--txt)}
@@ -535,6 +543,23 @@ function showOffline(ts){
 }
 
 /* ====== datos: ESPN ====== */
+/* cuotas americanas -> decimales */
+function am2dec(a){ a=parseFloat(String(a==null?'':a).replace('+','')); if(isNaN(a)||!a) return null; return a>0?1+a/100:1+100/Math.abs(a); }
+function parseOdds(c){
+  try{
+    var o=(c.odds||[])[0]; if(!o) return null;
+    var g=function(x,k){ return x&&x[k]&&x[k].close?x[k].close.odds:null; };
+    var ou=o.overUnder!=null?+o.overUnder:null;
+    var r={bk:(o.provider&&(o.provider.displayName||o.provider.name))||'Casa',ou:ou,
+      ov:am2dec(g(o.total,'over')),un:am2dec(g(o.total,'under')),
+      det:o.details||'',
+      mlH:am2dec(g(o.moneyline,'home')),mlA:am2dec(g(o.moneyline,'away')),
+      ouOpen:null};
+    var op=o.total&&o.total.over&&o.total.over.open&&o.total.over.open.line; if(op){ var v=parseFloat(String(op).replace(/[ou]/,'')); if(!isNaN(v)) r.ouOpen=v; }
+    if(r.ou==null&&!r.det&&!r.mlH) return null;
+    return r;
+  }catch(x){ return null; }
+}
 function parseEvent(e){
   var c = e.competitions && e.competitions[0]; if(!c) return null;
   var home = c.competitors.find(function(x){return x.homeAway==='home';});
@@ -543,7 +568,7 @@ function parseEvent(e){
   function T(x){ var t=x.team; return {id:String(t.id),abbr:t.abbreviation,name:t.shortDisplayName||t.displayName||t.abbreviation,logo:t.logo||'',color:t.color||'',alt:t.alternateColor||''}; }
   var st = (e.status||c.status||{}).type||{};
   var sc=function(x){ var v=x.score; if(v&&typeof v==='object') v=v.displayValue||v.value; return v==null||v===''?null:String(v); };
-  return {id:String(e.id),date:e.date,state:st.state||'pre',completed:!!st.completed,detail:st.shortDetail||'',home:T(home),away:T(away),hs:sc(home),as:sc(away)};
+  return {id:String(e.id),date:e.date,state:st.state||'pre',completed:!!st.completed,detail:st.shortDetail||'',home:T(home),away:T(away),hs:sc(home),as:sc(away),odds:parseOdds(c)};
 }
 
 async function loadDay(){
@@ -857,6 +882,7 @@ function gameBar(g,info,tog,isOpen){
   var live=g.state==='in', fin=g.state==='post'||g.completed;
   var scr=(g.as!=null&&g.hs!=null&&(live||fin))?' '+esc(g.as)+'-'+esc(g.hs):'';
   var chip=live?'<b class="live">En vivo'+scr+'</b>':(fin?'<b>Final'+scr+'</b>':'<b>'+timeLabel(g.date)+'</b>');
+  if(!live&&!fin&&g.odds&&g.odds.det&&g.odds.det!=='EVEN') info=esc(g.odds.det)+' · '+info;
   var cv=tog?'<span class="cv" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></span>':'';
   return '<div class="gh'+(tog?' tg'+(isOpen?' open':''):'')+'"'+(tog?' data-act="gtog" data-gid="'+esc(g.id)+'" role="button" tabindex="0" aria-expanded="'+!!isOpen+'"':'')+'><img src="'+esc(g.away.logo)+'" alt="" onerror="this.style.visibility=\'hidden\'"><span class="tn">'+esc(g.away.abbr)+'</span><span class="at">en</span>'+
     '<span class="tn">'+esc(g.home.abbr)+'</span><img src="'+esc(g.home.logo)+'" alt="" onerror="this.style.visibility=\'hidden\'">'+
@@ -935,6 +961,7 @@ function teamGames(team){
   });
   return out;
 }
+function defTotal(g,est){ return (g.odds&&g.odds.ou!=null)?g.odds.ou:Math.floor(est)+0.5; }
 function avgOf(a,k){ return a.reduce(function(s,x){return s+x[k];},0)/a.length; }
 function renderEq(){
   var box=$('p-eq');
@@ -949,10 +976,22 @@ function renderEq(){
     html+=gameBar(g,rdy?'total estimado':'cargando…');
     if(!rdy){ html+='<div class="skc"></div>'; return; }
     var est=(avgOf(A,'pf')+avgOf(H,'pa'))/2+(avgOf(H,'pf')+avgOf(A,'pa'))/2;
-    var ck='T|'+g.id, line=S.custom[ck]!=null?S.custom[ck]:Math.floor(est)+0.5;
+    var ck='T|'+g.id, line=S.custom[ck]!=null?S.custom[ck]:defTotal(g,est);
     var hitf=S.dir==='over'?function(t){return t>line;}:function(t){return t<line;};
     var hA=A.filter(function(x){return hitf(x.tot);}).length, hH=H.filter(function(x){return hitf(x.tot);}).length;
     var pct=Math.round((hA+hH)/(A.length+H.length)*100);
+    var od=g.odds, bk='';
+    if(od&&od.ou!=null){
+      var onLine=Math.abs(line-od.ou)<0.01, dec=S.dir==='over'?od.ov:od.un;
+      var pp=(hA+hH+1)/(A.length+H.length+2), fair=1/pp, val=onLine&&dec&&pp*dec>1.03;
+      bk='<div class="bk"><div class="bk-h">'+esc(od.bk)+' · línea real</div>'+
+        '<div class="bk-r"><span>Total <b>'+fmt(od.ou)+'</b>'+(od.ouOpen!=null&&od.ouOpen!==od.ou?' <small>(abrió '+fmt(od.ouOpen)+')</small>':'')+'</span>'+
+        '<span>Más <b>'+(od.ov?od.ov.toFixed(2):'—')+'</b> · Menos <b>'+(od.un?od.un.toFixed(2):'—')+'</b></span></div>'+
+        (onLine?'<div class="bk-v'+(val?' ok':'')+'">'+(S.dir==='over'?'Más de ':'Menos de ')+fmt(od.ou)+': '+Math.round(pp*100)+'% según sus partidos · cuota justa '+fair.toFixed(2)+(dec?' vs casa '+dec.toFixed(2):'')+(val?' · <b>hay valor</b>':' · sin valor claro')+'</div>':
+          '<div class="bk-v">Estás usando tu línea ('+fmt(line)+'). La de la casa es '+fmt(od.ou)+'.</div>')+
+        (od.mlH&&od.mlA?'<div class="bk-r"><span>Ganador</span><span>'+esc(g.away.abbr)+' <b>'+od.mlA.toFixed(2)+'</b> · '+esc(g.home.abbr)+' <b>'+od.mlH.toFixed(2)+'</b></span></div>':'')+
+      '</div>';
+    }
     var col=function(t,arr){
       return '<div class="eqt"><h4><i style="background:'+accentColor(t)+'"></i>'+esc(t.abbr)+'</h4>'+
         '<div class="r">Anotó<b>'+avgOf(arr,'pf').toFixed(1)+'</b></div>'+
@@ -961,7 +1000,7 @@ function renderEq(){
         '<div class="vs" style="margin:8px 0 0">'+arr.slice().reverse().map(function(x){return '<span class="v '+(hitf(x.tot)?'h':'m')+'">'+x.tot+'</span>';}).join('')+'</div></div>';
     };
     html+='<div class="eqc"><div class="eq2">'+col(g.away,A)+col(g.home,H)+'</div>'+
-      '<div class="est"><div class="n">'+est.toFixed(1)+'</div><small>Total estimado del partido</small></div>'+
+      '<div class="est"><div class="n">'+est.toFixed(1)+'</div><small>Total estimado según sus partidos</small></div>'+bk+
       '<div class="tl"><div class="stp"><button data-act="tl" data-d="-0.5" data-gid="'+g.id+'" aria-label="Bajar total">−</button>'+
       '<input type="number" inputmode="decimal" step="0.5" min="1" value="'+fmt(line)+'" data-act="tlin" data-gid="'+g.id+'" aria-label="Total">'+
       '<button data-act="tl" data-d="0.5" data-gid="'+g.id+'" aria-label="Subir total">+</button></div>'+
@@ -1212,7 +1251,7 @@ function bind(){
       var g=S.games.filter(function(x){return x.id===gid;})[0]; if(!g) return;
       var A=teamGames(g.away), H=teamGames(g.home); if(!A.length||!H.length) return;
       var est=(avgOf(A,'pf')+avgOf(H,'pa'))/2+(avgOf(H,'pf')+avgOf(A,'pa'))/2;
-      var cur=S.custom[ck]!=null?S.custom[ck]:Math.floor(est)+0.5;
+      var cur=S.custom[ck]!=null?S.custom[ck]:defTotal(g,est);
       S.custom[ck]=Math.max(0.5,cur+parseFloat(t.getAttribute('data-d'))); saveLines(); renderEq();
     }
   });
