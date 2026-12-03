@@ -743,9 +743,10 @@ function buildTeam(g,team,opp,home,mode){
 /* puntaje de pick: probabilidad + colchón sobre la línea + piso + constancia − pocos partidos */
 function pickScore(e){
   var a=e.an; if(a.state==='base') return -100+a.p;
-  var cush=Math.max(-1,Math.min(1,a.margin/Math.max(a.line,1)));
+  var cush=Math.max(-0.5,Math.min(0.5,a.margin/Math.max(a.avg,1)));
   var floor=e.dir==='over'?(a.min>a.line?4:0):(a.max<a.line?4:0);
-  return a.p*100 + cush*10 + floor + (a.cv<=0.22?3:(a.cv<=0.38?1:0)) - (a.n<3?20:0) - (e.isOut?50:0);
+  var low=e.dir==='over'&&a.line<0.35*a.avg?6:0; /* línea demasiado baja respecto a su promedio: pick poco útil */
+  return a.p*100 + cush*10 + floor + (a.cv<=0.22?4:(a.cv<=0.38?2:-4)) - low - (a.n<3?20:0) - (e.isOut?50:0);
 }
 function sortEntries(out,how){
   var sorters={
