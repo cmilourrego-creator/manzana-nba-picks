@@ -275,10 +275,12 @@ def load_injuries():
 
 
 # ---------------- modelo ----------------
-def team_games(cache):
-    """Por equipo: partidos de más reciente a más antiguo con posesiones, puntos y filas del rival."""
+def team_games(cache, before='9999'):
+    """Por equipo: partidos (antes de la fecha dada) de más reciente a más antiguo con posesiones, puntos y filas del rival."""
     tg = {}
     for gid, b in cache['boxes'].items():
+        if b['d'][:10] >= before:
+            continue
         ids = list(b['t'])
         for tid in ids:
             oid = ids[1] if ids[0] == tid else ids[0]
@@ -388,24 +390,185 @@ def project_player(pid, log, ctx):
     return {'min': round(proj_min, 1), 'mk': out, 'notes': notes}
 
 
-def main():
-    today = None
-    if '--date' in sys.argv:
-        today = sys.argv[sys.argv.index('--date') + 1]
-    else:
-        today = datetime.now(ET).strftime('%Y%m%d')
-    cache, sb = update_boxes(today)
+# ---------------- probabilidades (las mismas fórmulas que usa la página) ----------------
+MK_IDX = {'pts': [4], 'reb': [5], 'ast': [6], 'tpm': [7], 'stl': [8], 'blk': [9], 'tov': [10],
+          'pra': [4, 5, 6], 'pr': [4, 5], 'pa': [4, 6], 'ra': [5, 6]}
+
+
+def nb_cdf(mu, var, k):
+    if k < 0:
+        return 0.0
+    s = 0.0
+    if var <= mu * 1.0001:
+        pm = math.exp(-mu)
+        for i in range(k + 1):
+            s += pm
+            pm *= mu / (i + 1)
+        return min(1.0, s)
+    r = mu * mu / (var - mu)
+    p = r / (r + mu)
+    pm = p ** r
+    for i in range(k + 1):
+        s += pm
+        pm *= (i + r) / (i + 1) * (1 - p)
+    return min(1.0, s)
+
+
+def nb_probs(mu, var, line):
+    k = math.floor(line)
+    if line == k:
+        return 1 - nb_cdf(mu, var, k), nb_cdf(mu, var, k - 1)
+    return 1 - nb_cdf(mu, var, k), nb_cdf(mu, var, k)
+
+
+def boot_probs(vals, mu, line):
+    w = [0.5 ** (i / 15) for i in range(len(vals))]
+    sw = sum(w)
+    avg = sum(v * x for v, x in zip(vals, w)) / sw if sw else 0
+    if avg <= 0:
+        return None
+    s = mu / avg
+    ov = un = 0.0
+    for v, x in zip(vals, w):
+        y = v * s
+        fl = math.floor(y)
+        fr = y - fl
+        ov += x / sw * ((1 - fr if fl > line else 0) + (fr if fl + 1 > line else 0))
+        un += x / sw * ((1 - fr if fl < line else 0) + (fr if fl + 1 < line else 0))
+    return ov, un
+
+
+def mix_probs(vals, mu, var, line):
+    a = nb_probs(mu, var, line)
+    b = boot_probs(vals, mu, line)
+    if b is None:
+        return a
+    return 0.5 * a[0] + 0.5 * b[0], 0.5 * a[1] + 0.5 * b[1]
+
+
+def market_adjust(player):
+    """Proyección final por mercado: mezcla del modelo con la media que implica la cuota (sin comisión).
+    El modelo pesa hasta 60% según los partidos jugados. Guarda media, varianza y probabilidades."""
+    n = len(player['log'])
+    for mk, L in player['lines'].items():
+        m = player['proj']['mk'].get(mk)
+        if not m:
+            continue
+        vals = [sum(r[i] for i in MK_IDX[mk]) for r in player['log']]
+        ratio = m['var'] / max(m['mu'], 0.05)
+        vf = lambda mu: max(mu * ratio, mu * 1.05)
+        mu, var, w, mm = m['mu'], m['var'], 1.0, None
+        if L.get('ov') and L.get('un'):
+            fo = (1 / L['ov']) / (1 / L['ov'] + 1 / L['un'])
+            lo, hi = 0.02, L['line'] * 3 + 6
+            for _ in range(40):
+                mid = (lo + hi) / 2
+                if mix_probs(vals, mid, vf(mid), L['line'])[0] < fo:
+                    lo = mid
+                else:
+                    hi = mid
+            mm = (lo + hi) / 2
+            w = 0.6 * min(1, n / 15)
+            mu = w * m['mu'] + (1 - w) * mm
+            var = vf(mu) * 1.1
+        po, pu = mix_probs(vals, mu, var, L['line'])
+        L.update({'mu': round(mu, 3), 'v': round(var, 3), 'w': round(w, 3), 'mm': round(mm, 3) if mm is not None else None,
+                  'po': round(po, 4), 'pu': round(pu, 4)})
+
+
+def best_side(p, mk, L):
+    """Lado con mayor valor esperado, o None si falta cuota."""
+    if 'po' not in L:
+        return None
+    ev_o = L['po'] * L['ov'] - 1 if L.get('ov') else None
+    ev_u = L['pu'] * L['un'] - 1 if L.get('un') else None
+    if ev_o is None and ev_u is None:
+        return None
+    if ev_u is not None and (ev_o is None or ev_u > ev_o):
+        return 'un', ev_u, L['pu'], L['un']
+    return 'ov', ev_o, L['po'], L['ov']
+
+
+def eligible(p):
+    out = p.get('inj') and str(p['inj'].get('s', '')).lower().startswith('out')
+    return not out and len(p['log']) >= 5 and p['proj']['min'] >= 14
+
+
+def performance(ddir):
+    """Rendimiento histórico de los props con valor (+5%) en días con resultado."""
+    days, calib, by_mk = [], {}, {}
+    tot = {'w': 0, 'l': 0, 'p': 0, 'u': 0.0}
+    top = {'w': 0, 'l': 0, 'u': 0.0}
+    for fn in sorted(os.listdir(ddir)):
+        with open(os.path.join(ddir, fn)) as f:
+            day = json.load(f)
+        res = day.get('res') or {}
+        if not res:
+            continue
+        rec = {'d': day['date'], 'w': 0, 'l': 0, 'u': 0.0}
+        cand = []
+        for pid, p in day['players'].items():
+            r = res.get(pid)
+            if not r or not eligible(p):
+                continue
+            for mk, L in p['lines'].items():
+                b = best_side(p, mk, L)
+                if not b:
+                    continue
+                side, ev, prob, dec = b
+                actual = sum(r[i - 3] for i in MK_IDX[mk])  # res: [min, pts, reb, ast, ...]
+                if actual == L['line']:
+                    continue
+                won = (actual > L['line']) if side == 'ov' else (actual < L['line'])
+                bk = min(int(prob * 20) * 5, 80)
+                c = calib.setdefault(bk, [0, 0, 0.0])
+                c[0] += 1
+                c[1] += won
+                c[2] += prob
+                if ev >= 0.05:
+                    cand.append((ev, pid, won, dec))
+                    rec['w' if won else 'l'] += 1
+                    rec['u'] += (dec - 1) if won else -1
+                    m = by_mk.setdefault(mk, [0, 0, 0.0])
+                    m[0 if won else 1] += 1
+                    m[2] += (dec - 1) if won else -1
+        # los 10 mejores del día (uno por jugador), como en la portada
+        cand.sort(reverse=True)
+        seen = set()
+        for ev, pid, won, dec in cand:
+            if pid in seen or len(seen) >= 10:
+                continue
+            seen.add(pid)
+            top['w' if won else 'l'] += 1
+            top['u'] += (dec - 1) if won else -1
+        rec['u'] = round(rec['u'], 2)
+        days.append(rec)
+        tot['w'] += rec['w']
+        tot['l'] += rec['l']
+        tot['u'] += rec['u']
+    tot['u'] = round(tot['u'], 2)
+    top['u'] = round(top['u'], 2)
+    return {'updated': datetime.now(ET).strftime('%Y-%m-%d %H:%M'), 'dias': days, 'total': tot, 'top': top,
+            'calib': [[k, v[0], round(v[1] / v[0], 4), round(v[2] / v[0], 4)] for k, v in sorted(calib.items())],
+            'mercados': {k: [v[0], v[1], round(v[2], 2)] for k, v in by_mk.items()}}
+
+
+def build_day(date, cache, inj, sb=None):
+    """Proyecciones de un día usando solo partidos anteriores a esa fecha (sin mirar el futuro)."""
+    iso = f'{date[:4]}-{date[4:6]}-{date[6:]}'
+    sb = sb or get(f'{SITE}/scoreboard?dates={date}') or {}
     games = parse_games(sb)
-    inj = load_injuries()
-    tg = team_games(cache)
+    tg = team_games(cache, iso)
+    if not tg:
+        return None
     ratings, lg = team_ratings(tg)
     allowed, dvp_lg, dvp_rank = defense_vs_pos(cache, tg)
+    pre = [g['id'] for g in games]
     with ThreadPoolExecutor(6) as ex:
-        props = dict(zip([g['id'] for g in games], ex.map(fetch_props, [g['id'] for g in games])))
-    yday = (datetime.strptime(today, '%Y%m%d') - timedelta(days=1)).strftime('%Y-%m-%d')
+        props = dict(zip(pre, ex.map(fetch_props, pre)))
+    yday = (datetime.strptime(date, '%Y%m%d') - timedelta(days=1)).strftime('%Y-%m-%d')
     teams = cache['teams']
     abbr = lambda t: teams.get(t, {}).get('abbr', '')
-
     players_out = {}
     for g in games:
         gp = props.get(g['id'], {})
@@ -413,7 +576,7 @@ def main():
             tid, oid = g[side]['id'], g[oside]['id']
             gs = tg.get(tid, [])
             b2b = bool(gs) and gs[0]['d'][:10] == yday
-            # plantilla actual: jugadores cuyo último equipo es este y que jugaron en sus últimos 12 partidos
+            # plantilla: jugadores cuyo último equipo es este y que jugaron en sus últimos 12 partidos
             recent = set()
             for x in gs[:12]:
                 recent |= set(x['rows'])
@@ -424,17 +587,14 @@ def main():
             game_pace = (gr.get('pace', lg['pace']) * orr.get('pace', lg['pace'])) / lg['pace']
             for pid in roster:
                 log = []
-                for x in gs:
-                    r = x['rows'].get(pid)
-                    if r:
-                        log.append({'r': r, 'd': x['d'][:10], 'o': abbr(x['opp']), 'h': x['h'], 'pf': x['pf'], 'pa': x['pa']})
-                # partidos con otro equipo (traspasos) también cuentan para su producción
+                # todos sus partidos anteriores, con cualquier equipo (traspasos incluidos)
                 for gid, b in cache['boxes'].items():
+                    if b['d'][:10] >= iso:
+                        continue
                     for t2, tt in b['t'].items():
-                        if t2 != tid and pid in tt['p']:
+                        if pid in tt['p']:
                             o2 = [k for k in b['t'] if k != t2][0]
-                            log.append({'r': tt['p'][pid], 'd': b['d'][:10], 'o': abbr(o2), 'h': tt['h'],
-                                        'pf': tt.get('s', 0), 'pa': b['t'][o2].get('s', 0)})
+                            log.append({'r': tt['p'][pid], 'd': b['d'][:10], 'o': abbr(o2), 'h': tt['h']})
                 log.sort(key=lambda x: x['d'], reverse=True)
                 if not log:
                     continue
@@ -449,25 +609,86 @@ def main():
                     continue
                 pr = project_player(pid, log, ctx)
                 meta = cache['players'][pid]
-                players_out[pid] = {
+                pl = {
                     'id': pid, 'name': meta[0], 'pos': meta[1], 'num': meta[2], 'team': tid, 'opp': oid, 'gid': g['id'],
                     'home': 1 if side == 'home' else 0, 'bkt': bkt, 'inj': inj.get(pid),
                     'proj': pr, 'lines': gp.get(pid, {}),
                     # registro: fecha, rival, local, min, pts, reb, ast, 3pt, rob, tap, pérd, titular
                     'log': [[x['d'], x['o'], x['h']] + [round(v, 1) if i == 0 else int(v) for i, v in enumerate(x['r'][:R_TOV + 1])] + [x['r'][R_ST]] for x in log],
                 }
-    out = {
-        'updated': datetime.now(ET).strftime('%Y-%m-%d %H:%M'), 'date': today, 'games': games,
-        'teams': {t: dict(teams[t], **{'rt': ratings.get(t)}) for t in teams},
-        'league': lg, 'players': players_out,
-        'injuries': inj,
+                market_adjust(pl)
+                players_out[pid] = pl
+    return {
+        'updated': datetime.now(ET).strftime('%Y-%m-%d %H:%M'), 'date': date, 'games': games,
+        'teams': {t: dict(teams[t], **{'rt': ratings.get(t)}) for t in teams if t in ratings},
+        'league': lg, 'players': players_out, 'injuries': inj,
         'dvp': {t: {b: {mk: [round(allowed[t][b][mk], 2), dvp_rank[t][b][mk]] for mk in MARKETS} for b in 'GFC'} for t in allowed},
         'dvp_lg': {b: {mk: round(v, 2) for mk, v in dvp_lg[b].items()} for b in 'GFC'},
+        'res': {},
     }
-    with open(OUT, 'w') as f:
-        json.dump(out, f, separators=(',', ':'), ensure_ascii=False)
-    nprops = sum(len(p['lines']) for p in players_out.values())
-    print(f'{len(games)} partidos, {len(players_out)} jugadores, {nprops} props con línea real', file=sys.stderr)
+
+
+def add_results(day, cache, sb):
+    """Marcadores finales y estadística real de cada jugador (para calificar picks y medir el modelo)."""
+    fresh = {g['id']: g for g in parse_games(sb or {})}
+    for i, g in enumerate(day['games']):
+        f = fresh.get(g['id'])
+        if f:
+            g.update({k: f[k] for k in ('state', 'detail')})
+            g['home']['score'], g['away']['score'] = f['home']['score'], f['away']['score']
+    res = day.setdefault('res', {})
+    for pid, p in day['players'].items():
+        b = cache['boxes'].get(p['gid'])
+        if not b or p['team'] not in b['t']:
+            continue
+        r = b['t'][p['team']]['p'].get(pid)
+        res[pid] = [round(r[0], 1)] + [int(v) for v in r[1:R_TOV + 1]] if r else 0
+
+
+def main():
+    today = sys.argv[sys.argv.index('--date') + 1] if '--date' in sys.argv else datetime.now(ET).strftime('%Y%m%d')
+    cache, sb_today = update_boxes(today)
+    inj = load_injuries()
+    ddir = os.path.join(DATA, 'd')
+    os.makedirs(ddir, exist_ok=True)
+    dt = datetime.strptime(today, '%Y%m%d')
+    back = int(sys.argv[sys.argv.index('--backfill') + 1]) if '--backfill' in sys.argv else 1
+    dates = [(dt + timedelta(days=k)).strftime('%Y%m%d') for k in range(-back, 2)]
+    for date in dates:
+        path = os.path.join(ddir, date + '.json')
+        sb = sb_today if date == today else get(f'{SITE}/scoreboard?dates={date}')
+        if date < today and os.path.exists(path):
+            # día pasado ya generado: se conservan las proyecciones de antes del partido y solo se agregan resultados
+            with open(path) as f:
+                day = json.load(f)
+        else:
+            day = build_day(date, cache, inj, sb)
+            if day is None:
+                continue
+            if date < today:
+                day['late'] = True  # generado después de jugarse (sin datos posteriores, pero con lesiones de hoy)
+        if date < today:
+            add_results(day, cache, sb)
+        with open(path, 'w') as f:
+            json.dump(day, f, separators=(',', ':'), ensure_ascii=False)
+        if date == today:
+            with open(OUT, 'w') as f:
+                json.dump(day, f, separators=(',', ':'), ensure_ascii=False)
+        nprops = sum(len(p['lines']) for p in day['players'].values())
+        print(f'{date}: {len(day["games"])} partidos, {len(day["players"])} jugadores, {nprops} props, {len(day.get("res", {}))} resultados', file=sys.stderr)
+    with open(os.path.join(DATA, 'rendimiento.json'), 'w') as f:
+        json.dump(performance(ddir), f, separators=(',', ':'))
+    # índice de fechas (se guardan 45 días)
+    files = sorted(f[:-5] for f in os.listdir(ddir) if f.endswith('.json'))
+    for old in files[:-45]:
+        os.remove(os.path.join(ddir, old + '.json'))
+    idx = []
+    for d in files[-45:]:
+        with open(os.path.join(ddir, d + '.json')) as f:
+            j = json.load(f)
+        idx.append({'d': d, 'g': len(j['games']), 'r': bool(j.get('res'))})
+    with open(os.path.join(DATA, 'fechas.json'), 'w') as f:
+        json.dump({'hoy': today, 'updated': datetime.now(ET).strftime('%Y-%m-%d %H:%M'), 'dias': idx}, f, separators=(',', ':'))
 
 
 if __name__ == '__main__':
