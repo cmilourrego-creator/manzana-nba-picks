@@ -398,6 +398,8 @@ MK_IDX = {'pts': [4], 'reb': [5], 'ast': [6], 'tpm': [7], 'stl': [8], 'blk': [9]
 def nb_cdf(mu, var, k):
     if k < 0:
         return 0.0
+    if mu <= 1e-9:
+        return 1.0
     s = 0.0
     if var <= mu * 1.0001:
         pm = math.exp(-mu)
@@ -447,9 +449,8 @@ def mix_probs(vals, mu, var, line):
 
 
 def market_adjust(player):
-    """Proyección final por mercado: mezcla del modelo con la media que implica la cuota (sin comisión).
-    El modelo pesa hasta 60% según los partidos jugados. Guarda media, varianza y probabilidades."""
-    n = len(player['log'])
+    """Por cada línea real: probabilidad de la cuota sin comisión (fo/fu), media que implica la cuota (mm)
+    y probabilidades del modelo puro (po/pu) con su media y varianza (mu/v)."""
     for mk, L in player['lines'].items():
         m = player['proj']['mk'].get(mk)
         if not m:
@@ -457,7 +458,8 @@ def market_adjust(player):
         vals = [sum(r[i] for i in MK_IDX[mk]) for r in player['log']]
         ratio = m['var'] / max(m['mu'], 0.05)
         vf = lambda mu: max(mu * ratio, mu * 1.05)
-        mu, var, w, mm = m['mu'], m['var'], 1.0, None
+        po, pu = mix_probs(vals, m['mu'], m['var'], L['line'])
+        L.update({'mu': m['mu'], 'v': m['var'], 'po': round(po, 4), 'pu': round(pu, 4)})
         if L.get('ov') and L.get('un'):
             fo = (1 / L['ov']) / (1 / L['ov'] + 1 / L['un'])
             lo, hi = 0.02, L['line'] * 3 + 6
@@ -467,26 +469,7 @@ def market_adjust(player):
                     lo = mid
                 else:
                     hi = mid
-            mm = (lo + hi) / 2
-            w = 0.6 * min(1, n / 15)
-            mu = w * m['mu'] + (1 - w) * mm
-            var = vf(mu) * 1.1
-        po, pu = mix_probs(vals, mu, var, L['line'])
-        L.update({'mu': round(mu, 3), 'v': round(var, 3), 'w': round(w, 3), 'mm': round(mm, 3) if mm is not None else None,
-                  'po': round(po, 4), 'pu': round(pu, 4)})
-
-
-def best_side(p, mk, L):
-    """Lado con mayor valor esperado, o None si falta cuota."""
-    if 'po' not in L:
-        return None
-    ev_o = L['po'] * L['ov'] - 1 if L.get('ov') else None
-    ev_u = L['pu'] * L['un'] - 1 if L.get('un') else None
-    if ev_o is None and ev_u is None:
-        return None
-    if ev_u is not None and (ev_o is None or ev_u > ev_o):
-        return 'un', ev_u, L['pu'], L['un']
-    return 'ov', ev_o, L['po'], L['ov']
+            L.update({'fo': round(fo, 4), 'fu': round(1 - fo, 4), 'mm': round((lo + hi) / 2, 2)})
 
 
 def eligible(p):
@@ -494,63 +477,92 @@ def eligible(p):
     return not out and len(p['log']) >= 5 and p['proj']['min'] >= 14
 
 
+def hits10(p, mk, line, side):
+    vals = [sum(r[i] for i in MK_IDX[mk]) for r in p['log'][:10]]
+    return sum(1 for v in vals if (v > line if side == 'ov' else v < line)), len(vals)
+
+
+def picks_of_day(day):
+    """Las mismas reglas que usa la portada. Devuelve (más probables, rachas, detector)."""
+    cand = []
+    for pid, p in day['players'].items():
+        if not eligible(p):
+            continue
+        for mk, L in p['lines'].items():
+            if 'fo' not in L:
+                continue
+            side = 'ov' if L['fo'] >= L['fu'] else 'un'
+            prob = L['fo'] if side == 'ov' else L['fu']
+            h, n = hits10(p, mk, L['line'], side)
+            cand.append({'pid': pid, 'mk': mk, 'side': side, 'p': prob, 'dec': L['ov'] if side == 'ov' else L['un'],
+                         'line': L['line'], 'h': h, 'n': n})
+    top, seen = [], set()
+    for c in sorted(cand, key=lambda c: -c['p']):
+        if c['pid'] not in seen and len(top) < 10:
+            seen.add(c['pid'])
+            top.append(c)
+    streak, seen = [], set()
+    for c in sorted(cand, key=lambda c: (-c['h'], -c['p'])):
+        if c['n'] >= 10 and c['h'] >= 8 and c['pid'] not in seen:
+            seen.add(c['pid'])
+            streak.append(c)
+    det = []
+    for pid, p in day['players'].items():
+        if not eligible(p):
+            continue
+        for mk, L in p['lines'].items():
+            if 'fo' not in L or 'po' not in L:
+                continue
+            for side, pm, pk, dec in (('ov', L['po'], L['fo'], L['ov']), ('un', L['pu'], L['fu'], L['un'])):
+                if pm - pk >= 0.05:
+                    det.append({'pid': pid, 'mk': mk, 'side': side, 'p': pk, 'dec': dec, 'line': L['line']})
+    return top, streak, det
+
+
 def performance(ddir):
-    """Rendimiento histórico de los props con valor (+5%) en días con resultado."""
-    days, calib, by_mk = [], {}, {}
-    tot = {'w': 0, 'l': 0, 'p': 0, 'u': 0.0}
-    top = {'w': 0, 'l': 0, 'u': 0.0}
+    """Historial real de cada estrategia en días ya jugados (unidades: +cuota−1 si acierta, −1 si falla)."""
+    strat = {k: {'w': 0, 'l': 0, 'u': 0.0, 'dias': []} for k in ('top', 'racha', 'detector')}
+    calib = {}
     for fn in sorted(os.listdir(ddir)):
         with open(os.path.join(ddir, fn)) as f:
             day = json.load(f)
         res = day.get('res') or {}
         if not res:
             continue
-        rec = {'d': day['date'], 'w': 0, 'l': 0, 'u': 0.0}
-        cand = []
         for pid, p in day['players'].items():
             r = res.get(pid)
             if not r or not eligible(p):
                 continue
             for mk, L in p['lines'].items():
-                b = best_side(p, mk, L)
-                if not b:
+                if 'fo' not in L:
                     continue
-                side, ev, prob, dec = b
-                actual = sum(r[i - 3] for i in MK_IDX[mk])  # res: [min, pts, reb, ast, ...]
-                if actual == L['line']:
+                a = sum(r[i - 3] for i in MK_IDX[mk])
+                if a == L['line']:
                     continue
-                won = (actual > L['line']) if side == 'ov' else (actual < L['line'])
-                bk = min(int(prob * 20) * 5, 80)
-                c = calib.setdefault(bk, [0, 0, 0.0])
+                k = min(int(L['fo'] * 20) * 5, 95)
+                c = calib.setdefault(k, [0, 0])
                 c[0] += 1
-                c[1] += won
-                c[2] += prob
-                if ev >= 0.05:
-                    cand.append((ev, pid, won, dec))
-                    rec['w' if won else 'l'] += 1
-                    rec['u'] += (dec - 1) if won else -1
-                    m = by_mk.setdefault(mk, [0, 0, 0.0])
-                    m[0 if won else 1] += 1
-                    m[2] += (dec - 1) if won else -1
-        # los 10 mejores del día (uno por jugador), como en la portada
-        cand.sort(reverse=True)
-        seen = set()
-        for ev, pid, won, dec in cand:
-            if pid in seen or len(seen) >= 10:
-                continue
-            seen.add(pid)
-            top['w' if won else 'l'] += 1
-            top['u'] += (dec - 1) if won else -1
-        rec['u'] = round(rec['u'], 2)
-        days.append(rec)
-        tot['w'] += rec['w']
-        tot['l'] += rec['l']
-        tot['u'] += rec['u']
-    tot['u'] = round(tot['u'], 2)
-    top['u'] = round(top['u'], 2)
-    return {'updated': datetime.now(ET).strftime('%Y-%m-%d %H:%M'), 'dias': days, 'total': tot, 'top': top,
-            'calib': [[k, v[0], round(v[1] / v[0], 4), round(v[2] / v[0], 4)] for k, v in sorted(calib.items())],
-            'mercados': {k: [v[0], v[1], round(v[2], 2)] for k, v in by_mk.items()}}
+                c[1] += a > L['line']
+        for key, lst in zip(('top', 'racha', 'detector'), picks_of_day(day)):
+            rec = {'d': day['date'], 'w': 0, 'l': 0, 'u': 0.0}
+            for c in lst:
+                r = res.get(c['pid'])
+                if not r:
+                    continue
+                a = sum(r[i - 3] for i in MK_IDX[c['mk']])
+                if a == c['line']:
+                    continue
+                won = a > c['line'] if c['side'] == 'ov' else a < c['line']
+                rec['w' if won else 'l'] += 1
+                rec['u'] += (c['dec'] - 1) if won else -1
+            rec['u'] = round(rec['u'], 2)
+            st = strat[key]
+            st['dias'].append(rec)
+            st['w'] += rec['w']
+            st['l'] += rec['l']
+            st['u'] = round(st['u'] + rec['u'], 2)
+    return {'updated': datetime.now(ET).strftime('%Y-%m-%d %H:%M'), 'estrategias': strat,
+            'calib': [[k, v[0], round(v[1] / v[0], 4)] for k, v in sorted(calib.items()) if v[0] >= 20]}
 
 
 def build_day(date, cache, inj, sb=None):
@@ -628,6 +640,27 @@ def build_day(date, cache, inj, sb=None):
     }
 
 
+def freeze_started(day, path):
+    """Partidos que ya empezaron: se conservan las cuotas, líneas y proyecciones de antes del juego
+    (ESPN quita las cuotas al terminar y durante el partido las líneas son en vivo)."""
+    if not os.path.exists(path):
+        return
+    with open(path) as f:
+        old = json.load(f)
+    og = {g['id']: g for g in old.get('games', [])}
+    for g in day['games']:
+        o = og.get(g['id'])
+        if g['state'] == 'pre' or not o or o.get('state') != 'pre' and not o.get('frozen'):
+            continue
+        g['odds'] = o.get('odds') or g.get('odds')
+        g['frozen'] = True
+        for pid in [k for k, p in day['players'].items() if p['gid'] == g['id']]:
+            del day['players'][pid]
+        for pid, p in old['players'].items():
+            if p['gid'] == g['id']:
+                day['players'][pid] = p
+
+
 def add_results(day, cache, sb):
     """Marcadores finales y estadística real de cada jugador (para calificar picks y medir el modelo)."""
     fresh = {g['id']: g for g in parse_games(sb or {})}
@@ -665,6 +698,7 @@ def main():
             day = build_day(date, cache, inj, sb)
             if day is None:
                 continue
+            freeze_started(day, path)
             if date < today:
                 day['late'] = True  # generado después de jugarse (sin datos posteriores, pero con lesiones de hoy)
         if date < today:

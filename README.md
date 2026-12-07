@@ -1,11 +1,25 @@
 # Manzana NBA Picks
 
-App de picks NBA By Camilo Urrego. Datos: ESPN. Separada de manzanabasket.com (que no tiene apuestas). +18.
+Análisis de props de la NBA con datos reales: líneas de DraftKings, estadísticas de ESPN, proyecciones por jugador y simulación de 10.000 partidos.
 
-## Proyecciones (`proyecciones.html`)
+## Página (`index.html`)
 
-Panel con proyecciones por jugador ajustadas al rival, líneas reales de DraftKings (vía ESPN), simulaciones de 10.000 partidos, defensa del rival por posición, cara a cara de equipos y lesiones.
+- **Inicio**: lo más probable del día, rachas fuertes y partidos con su probabilidad de victoria.
+- **Props**: todas las líneas con filtros por mercado, partido, lado, estilo (racha, constancia, tendencia) y orden.
+- **Partidos**: ficha de cada juego (simulación del marcador, cara a cara, jugadores) y lesiones.
+- **Mis picks**: picks guardados en el navegador; se califican solos con el resultado real.
+- **Rendimiento**: historial público de cada estrategia y calibración de las probabilidades.
 
-- `scripts/build_data.py` descarga de ESPN los box scores de la temporada (caché en `data/boxes.json`), las cuotas, los props y las lesiones, y genera `data/hoy.json`. Solo usa Python estándar.
-- `.github/workflows/datos.yml` lo corre varias veces al día y guarda los datos (los horarios solo se activan en la rama principal; también se puede lanzar a mano desde Actions).
-- Modelo: ritmo por minuto del jugador (con más peso a lo reciente) × minutos proyectados, ajustado por defensa del rival vs su posición, ritmo del partido y local/visita. La simulación mezcla una binomial negativa con el remuestreo de sus propios partidos, y la proyección final se combina con lo que implica la cuota (el modelo pesa hasta 60% según los partidos jugados).
+Las probabilidades salen de la cuota sin comisión, porque en las pruebas es lo que mejor acierta. El modelo propio (minutos, ritmo, defensa del rival por posición) se muestra como análisis. No se usa para marcar "valor" mientras no demuestre ventaja con datos fuera de muestra.
+
+## Datos (`scripts/build_data.py`)
+
+Es un script en Python sin dependencias que ejecuta la acción `.github/workflows/datos.yml` varias veces al día. Genera estos archivos:
+
+- `data/d/AAAAMMDD.json`: el día con partidos, jugadores, líneas, proyecciones y resultados (se guardan 45 días).
+- `data/hoy.json`, `data/fechas.json` y `data/rendimiento.json`.
+- `data/boxes.json`: caché de box scores.
+
+Cada día se proyecta solo con partidos anteriores a esa fecha. Cuando un partido empieza, se congelan las cuotas de antes del juego.
+
+Para regenerar los datos localmente: `python3 scripts/build_data.py --backfill 3`.
